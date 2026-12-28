@@ -147,45 +147,81 @@ object DownloadEngine {
         tmpDir.mkdirs()
 
         try {
-            val request = YoutubeDLRequest(item.url).apply {
-                addOption("--no-playlist")
-                addOption("--no-mtime")
-                addOption("-o", "${tmpDir.absolutePath}/%(title).90s.%(ext)s")
-                when (item.fmt) {
-                    "mp3" -> {
-                        addOption("-x")
-                        addOption("--audio-format", "mp3")
-                        addOption("--audio-quality", "0")
+            val isYouTube = item.url.contains("youtube.com", true) || item.url.contains("youtu.be", true)
+            val attemptClients = if (isYouTube) listOf(
+                "android_vr,android,ios",
+                "mweb,web_embedded",
+                "default"
+            ) else listOf("")
+
+            var lastErr: Exception? = null
+            var succeeded = false
+
+            for (clientArg in attemptClients) {
+                if (cancelled.get()) throw InterruptedException("Cancelled")
+                // Clear partial files between fallback attempts
+                tmpDir.listFiles()?.forEach { it.delete() }
+
+                val request = YoutubeDLRequest(item.url).apply {
+                    addOption("--no-playlist")
+                    addOption("--no-mtime")
+                    addOption("--force-ipv4")
+                    addOption("--retries", "5")
+                    addOption("--fragment-retries", "5")
+                    addOption("-o", "${tmpDir.absolutePath}/%(title).90s.%(ext)s")
+                    if (isYouTube && clientArg.isNotEmpty() && clientArg != "default") {
+                        addOption("--extractor-args", "youtube:player_client=$clientArg")
                     }
-                    "m4a" -> {
-                        addOption("-f", "bestaudio[ext=m4a]/bestaudio/best")
+                    when (item.fmt) {
+                        "mp3" -> {
+                            addOption("-x")
+                            addOption("--audio-format", "mp3")
+                            addOption("--audio-quality", "0")
+                        }
+                        "m4a" -> {
+                            addOption("-f", "bestaudio[ext=m4a]/bestaudio/best")
+                        }
+                        "1080p" -> {
+                            addOption("-f", "bv*[height<=1080]+ba/b[height<=1080]/best")
+                            addOption("--merge-output-format", "mp4")
+                        }
+                        "720p" -> {
+                            addOption("-f", "bv*[height<=720]+ba/b[height<=720]/best")
+                            addOption("--merge-output-format", "mp4")
+                        }
+                        else -> {
+                            addOption("-f", "bv*+ba/b")
+                            addOption("--merge-output-format", "mp4")
+                        }
                     }
-                    "1080p" -> {
-                        addOption("-f", "bv*[height<=1080]+ba/b[height<=1080]/best")
-                        addOption("--merge-output-format", "mp4")
+                }
+
+                try {
+                    YoutubeDL.getInstance().execute(request, item.id) { progress, etaSeconds, line ->
+                        if (cancelled.get()) return@execute
+                        item.status = if (progress >= 99.5f) "Merging" else "Downloading"
+                        if (progress >= 0f) item.progress = progress.coerceIn(0f, 99.9f)
+                        if (etaSeconds >= 0L) item.etaSec = etaSeconds
+                        if (!line.isNullOrBlank()) {
+                            val dest = Regex("""Destination:\s+.*/([^/]+)""").find(line)
+                            if (dest != null) item.title = dest.groupValues[1].trim()
+                        }
                     }
-                    "720p" -> {
-                        addOption("-f", "bv*[height<=720]+ba/b[height<=720]/best")
-                        addOption("--merge-output-format", "mp4")
+                    succeeded = true
+                    break
+                } catch (e: Exception) {
+                    lastErr = e
+                    val msg = e.message ?: ""
+                    if (cancelled.get() || (!msg.contains("403") && !msg.contains("Sign in") && !msg.contains("not available"))) {
+                        throw e
                     }
-                    else -> {
-                        addOption("-f", "bv*+ba/b")
-                        addOption("--merge-output-format", "mp4")
-                    }
+                    // Retry with next YouTube player client
+                    item.status = "Fetching"
+                    item.progress = 0f
                 }
             }
 
-            YoutubeDL.getInstance().execute(request, item.id) { progress, etaSeconds, line ->
-                if (cancelled.get()) return@execute
-                item.status = if (progress >= 99.5f) "Merging" else "Downloading"
-                if (progress >= 0f) item.progress = progress.coerceIn(0f, 99.9f)
-                if (etaSeconds >= 0L) item.etaSec = etaSeconds
-                if (!line.isNullOrBlank()) {
-                    // Extract destination title if present
-                    val dest = Regex("""Destination:\s+.*/([^/]+)""").find(line)
-                    if (dest != null) item.title = dest.groupValues[1].trim()
-                }
-            }
+            if (!succeeded) throw (lastErr ?: IllegalStateException("Download failed"))
 
             if (cancelled.get()) throw InterruptedException("Cancelled")
 
