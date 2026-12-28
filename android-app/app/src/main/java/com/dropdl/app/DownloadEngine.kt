@@ -2,12 +2,15 @@ package com.dropdl.app
 
 import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.yausername.ffmpeg.FFmpeg
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
@@ -20,10 +23,45 @@ object DownloadEngine {
     private val pool = Executors.newFixedThreadPool(2)
     private val cancelFlags = ConcurrentHashMap<String, AtomicBoolean>()
 
+    @Volatile private var ytdlpReady = false
+    @Volatile private var ytdlpInitError: String? = null
+    private val initLock = Any()
+
+    fun isReady(): Boolean = ytdlpReady
+    fun initError(): String? = ytdlpInitError
+
+    fun initAsync(context: Context, onReady: (Boolean, String?) -> Unit) {
+        val appCtx = context.applicationContext
+        pool.execute {
+            val ok = ensureInitialized(appCtx)
+            onReady(ok, ytdlpInitError)
+        }
+    }
+
+    private fun ensureInitialized(appCtx: Context): Boolean {
+        if (ytdlpReady) return true
+        synchronized(initLock) {
+            if (ytdlpReady) return true
+            return try {
+                YoutubeDL.getInstance().init(appCtx)
+                try {
+                    FFmpeg.getInstance().init(appCtx)
+                } catch (_: Exception) {
+                    // Continue even if ffmpeg init fails
+                }
+                ytdlpReady = true
+                ytdlpInitError = null
+                true
+            } catch (e: Exception) {
+                ytdlpInitError = e.message ?: "Failed to initialize yt-dlp"
+                false
+            }
+        }
+    }
+
     fun enqueue(
         context: Context,
         item: DownloadItem,
-        bridgeUrl: String,
         onFinish: () -> Unit
     ) {
         val cancelled = AtomicBoolean(false)
@@ -32,9 +70,9 @@ object DownloadEngine {
 
         pool.execute {
             try {
-                when (EngineMode.valueOf(item.engine)) {
-                    EngineMode.TERMUX -> launchTermux(appCtx, item)
-                    EngineMode.BRIDGE -> runBridgeDownload(appCtx, item, bridgeUrl, cancelled)
+                val mode = try { EngineMode.valueOf(item.engine) } catch (_: Exception) { EngineMode.YTDLP }
+                when (mode) {
+                    EngineMode.YTDLP -> runEmbeddedYtDlp(appCtx, item, cancelled)
                     EngineMode.DIRECT -> runDirectDownload(appCtx, item, cancelled)
                 }
             } catch (e: Exception) {
@@ -43,7 +81,7 @@ object DownloadEngine {
                     item.error = "Cancelled by user"
                 } else {
                     item.status = "Failed"
-                    item.error = Fmt.shorten(e.message ?: "Download error", 90)
+                    item.error = Fmt.shorten(e.message ?: "Download error", 110)
                 }
                 item.speedBps = 0L
                 item.etaSec = -1L
@@ -56,81 +94,128 @@ object DownloadEngine {
 
     fun cancel(id: String) {
         cancelFlags[id]?.set(true)
-    }
-
-    private fun launchTermux(context: Context, item: DownloadItem) {
-        item.status = "Fetching"
-        val fmtFlag = when (item.fmt) {
-            "mp3" -> "-x --audio-format mp3"
-            "m4a" -> "-f bestaudio[ext=m4a]/bestaudio"
-            "1080p" -> "-f bv*[height<=1080]+ba/b[height<=1080]/best"
-            "720p" -> "-f bv*[height<=720]+ba/b[height<=720]/best"
-            else -> "-f bv*+ba/b"
-        }
-        val cmd = "yt-dlp $fmtFlag -o \"~/storage/downloads/DropDL/%(title)s.%(ext)s\" \"${item.url}\""
-
-        // Try Termux RUN_COMMAND intent if installed
-        val intent = Intent("com.termux.RUN_COMMAND").apply {
-            setClassName("com.termux", "com.termux.app.RunCommandService")
-            putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash")
-            putExtra("com.termux.RUN_COMMAND_ARGUMENTS", arrayOf("-lc", cmd))
-            putExtra("com.termux.RUN_COMMAND_BACKGROUND", false)
-        }
         try {
-            val started = context.startService(intent)
-            if (started != null) {
-                item.status = "Completed"
-                item.progress = 100f
-                item.title = "Sent to Termux yt-dlp"
-                return
-            }
+            YoutubeDL.getInstance().destroyProcessById(id)
         } catch (_: Exception) {
         }
-        throw IllegalStateException("Termux not found or RUN_COMMAND disabled. Switch to Direct or Bridge API.")
     }
 
-    private fun runBridgeDownload(
+    // --------------------------------------------------------- Embedded yt-dlp
+    private fun runEmbeddedYtDlp(
         context: Context,
         item: DownloadItem,
-        bridgeBase: String,
         cancelled: AtomicBoolean
     ) {
-        val base = bridgeBase.trim().trimEnd('/')
-        if (base.isEmpty()) {
-            throw IllegalStateException("Set a Bridge API URL first (e.g. http://192.168.1.5:8787).")
+        item.status = "Fetching"
+        if (!ensureInitialized(context)) {
+            throw IllegalStateException(ytdlpInitError ?: "yt-dlp failed to initialize")
         }
-        val encoded = java.net.URLEncoder.encode(item.url, "UTF-8")
-        val targetUrl = "$base/download?url=$encoded&format=${item.fmt}"
-        streamUrlToDownloads(context, item, targetUrl, cancelled)
+        if (cancelled.get()) throw InterruptedException("Cancelled")
+
+        // Download into app cache first (always writable on Android 7–16 without extra permissions)
+        val tmpDir = File(context.cacheDir, "dropdl_${item.id}")
+        tmpDir.mkdirs()
+
+        try {
+            val request = YoutubeDLRequest(item.url).apply {
+                addOption("--no-playlist")
+                addOption("--no-mtime")
+                addOption("-o", "${tmpDir.absolutePath}/%(title).90s.%(ext)s")
+                when (item.fmt) {
+                    "mp3" -> {
+                        addOption("-x")
+                        addOption("--audio-format", "mp3")
+                        addOption("--audio-quality", "0")
+                    }
+                    "m4a" -> {
+                        addOption("-f", "bestaudio[ext=m4a]/bestaudio/best")
+                    }
+                    "1080p" -> {
+                        addOption("-f", "bv*[height<=1080]+ba/b[height<=1080]/best")
+                        addOption("--merge-output-format", "mp4")
+                    }
+                    "720p" -> {
+                        addOption("-f", "bv*[height<=720]+ba/b[height<=720]/best")
+                        addOption("--merge-output-format", "mp4")
+                    }
+                    else -> {
+                        addOption("-f", "bv*+ba/b")
+                        addOption("--merge-output-format", "mp4")
+                    }
+                }
+            }
+
+            YoutubeDL.getInstance().execute(request, item.id) { progress, etaSeconds, line ->
+                if (cancelled.get()) return@execute
+                item.status = if (progress >= 99.5f) "Merging" else "Downloading"
+                if (progress >= 0f) item.progress = progress.coerceIn(0f, 99.9f)
+                if (etaSeconds >= 0L) item.etaSec = etaSeconds
+                if (!line.isNullOrBlank()) {
+                    // Extract destination title if present
+                    val dest = Regex("""Destination:\s+.*/([^/]+)""").find(line)
+                    if (dest != null) item.title = dest.groupValues[1].trim()
+                }
+            }
+
+            if (cancelled.get()) throw InterruptedException("Cancelled")
+
+            val outputFile = tmpDir.listFiles()
+                ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
+                ?.maxByOrNull { it.length() }
+                ?: throw IllegalStateException("No video/audio file produced by yt-dlp")
+
+            val uriStr = copyToDownloads(context, outputFile, item.fmt)
+            item.title = outputFile.name
+            item.fileUri = uriStr
+            item.totalBytes = outputFile.length()
+            item.downloadedBytes = outputFile.length()
+            item.progress = 100f
+            item.speedBps = 0L
+            item.etaSec = 0L
+            item.status = "Completed"
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 
-    private val SITE_DOMAINS = listOf(
-        "youtube.com", "youtu.be", "tiktok.com", "instagram.com",
-        "twitter.com", "x.com", "facebook.com", "reddit.com", "vimeo.com"
-    )
+    private fun copyToDownloads(context: Context, src: File, fmt: String): String {
+        val fileName = src.name
+        val mime = guessMime(fileName, fmt)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/DropDL")
+            }
+            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Cannot create file in Downloads")
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                FileInputStream(src).use { input -> input.copyTo(out, 64 * 1024) }
+            } ?: throw IllegalStateException("Output stream unavailable")
+            uri.toString()
+        } else {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "DropDL"
+            )
+            dir.mkdirs()
+            val dest = File(dir, fileName)
+            FileInputStream(src).use { input ->
+                FileOutputStream(dest).use { out -> input.copyTo(out, 64 * 1024) }
+            }
+            Uri.fromFile(dest).toString()
+        }
+    }
 
+    // --------------------------------------------------------- Direct HTTP
     private fun runDirectDownload(
         context: Context,
         item: DownloadItem,
         cancelled: AtomicBoolean
     ) {
-        val host = try { URL(item.url).host.lowercase() } catch (_: Exception) { "" }
-        if (SITE_DOMAINS.any { host.contains(it) }) {
-            throw IllegalStateException(
-                "YouTube/social links need yt-dlp extraction. Switch Engine Mode to 'Termux yt-dlp' or 'Bridge API'."
-            )
-        }
-        streamUrlToDownloads(context, item, item.url, cancelled)
-    }
-
-    private fun streamUrlToDownloads(
-        context: Context,
-        item: DownloadItem,
-        urlString: String,
-        cancelled: AtomicBoolean
-    ) {
         item.status = "Fetching"
-        var conn = openConnection(urlString)
+        var conn = openConnection(item.url)
         var redirects = 0
         while (conn.responseCode in listOf(301, 302, 303, 307, 308) && redirects < 5) {
             val next = conn.getHeaderField("Location") ?: break
@@ -141,15 +226,12 @@ object DownloadEngine {
         val code = conn.responseCode
         if (code !in 200..299) {
             conn.disconnect()
-            if (code == 429) {
-                throw IllegalStateException("HTTP 429 (rate limited). Use Termux yt-dlp or Bridge API for video sites.")
-            }
             throw IllegalStateException("HTTP $code")
         }
 
         val total = conn.contentLengthLong
         if (total > 0) item.totalBytes = total
-        val fileName = guessFileName(urlString, conn.getHeaderField("Content-Disposition"), item.fmt)
+        val fileName = guessFileName(item.url, conn.getHeaderField("Content-Disposition"), item.fmt)
         item.title = fileName
         item.status = "Downloading"
 
@@ -193,8 +275,6 @@ object DownloadEngine {
                         if (cancelled.get()) {
                             item.status = "Cancelled"
                             item.error = "Cancelled by user"
-                            item.speedBps = 0L
-                            item.etaSec = -1L
                             return
                         }
                         val read = input.read(buf)
@@ -202,9 +282,7 @@ object DownloadEngine {
                         output.write(buf, 0, read)
                         downloaded += read
                         item.downloadedBytes = downloaded
-                        if (total > 0) {
-                            item.progress = ((downloaded * 100f) / total).coerceIn(0f, 99.9f)
-                        }
+                        if (total > 0) item.progress = ((downloaded * 100f) / total).coerceIn(0f, 99.9f)
                         val now = System.currentTimeMillis()
                         val dt = now - lastTime
                         if (dt >= 400L) {
@@ -235,7 +313,7 @@ object DownloadEngine {
             connectTimeout = 15000
             readTimeout = 30000
             instanceFollowRedirects = true
-            setRequestProperty("User-Agent", "DropDL-Android/1.0")
+            setRequestProperty("User-Agent", "DropDL-Android/2.0")
         }
     }
 

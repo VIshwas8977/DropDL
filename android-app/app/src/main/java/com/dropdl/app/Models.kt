@@ -21,16 +21,15 @@ fun formatLabel(key: String): String =
     FORMAT_OPTIONS.firstOrNull { it.key == key }?.label ?: key
 
 enum class EngineMode(val label: String) {
-    DIRECT("Direct"),
-    TERMUX("Termux yt-dlp"),
-    BRIDGE("Bridge API")
+    YTDLP("Built-in yt-dlp"),
+    DIRECT("Direct URL")
 }
 
 data class DownloadItem(
     val id: String,
     val url: String,
     val fmt: String = "best",
-    val engine: String = EngineMode.DIRECT.name,
+    val engine: String = EngineMode.YTDLP.name,
     @Volatile var title: String = "",
     @Volatile var status: String = "Queued",
     @Volatile var progress: Float = 0f,
@@ -68,7 +67,7 @@ data class DownloadItem(
                 id = obj.optString("id"),
                 url = obj.optString("url"),
                 fmt = obj.optString("fmt", "best"),
-                engine = obj.optString("engine", EngineMode.DIRECT.name),
+                engine = obj.optString("engine", EngineMode.YTDLP.name),
                 title = obj.optString("title"),
                 status = if (active) "Cancelled" else status,
                 progress = obj.optDouble("progress", 0.0).toFloat(),
@@ -111,8 +110,8 @@ object HistoryStore {
 
     fun loadEngine(context: Context): EngineMode {
         val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_ENGINE, EngineMode.DIRECT.name)
-        return try { EngineMode.valueOf(raw ?: EngineMode.DIRECT.name) } catch (_: Exception) { EngineMode.DIRECT }
+            .getString(KEY_ENGINE, EngineMode.YTDLP.name)
+        return try { EngineMode.valueOf(raw ?: EngineMode.YTDLP.name) } catch (_: Exception) { EngineMode.YTDLP }
     }
 
     fun saveEngine(context: Context, mode: EngineMode) {

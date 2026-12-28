@@ -50,16 +50,15 @@ class MainActivity : Activity() {
 
     private var activeTab = "drop"
     private var selectedFormat = "best"
-    private var engineMode = EngineMode.DIRECT
+    private var engineMode = EngineMode.YTDLP
 
     private lateinit var dropView: View
     private lateinit var downloadingView: View
     private lateinit var progressView: View
 
     private lateinit var urlInput: EditText
-    private lateinit var bridgeInput: EditText
-    private lateinit var bridgeContainer: LinearLayout
     private lateinit var dropStatus: TextView
+    private lateinit var engineBadge: TextView
 
     private lateinit var dlCountLabel: TextView
     private lateinit var dlListContainer: LinearLayout
@@ -102,6 +101,21 @@ class MainActivity : Activity() {
         handleShareIntent(intent)
         switchTab("drop")
         handler.post(tickRunnable)
+
+        // Pre-initialize embedded yt-dlp + ffmpeg in the background
+        DownloadEngine.initAsync(this) { ok, err ->
+            runOnUiThread {
+                if (ok) {
+                    engineBadge.text = "YT-DLP READY"
+                    engineBadge.setTextColor(GREEN)
+                } else {
+                    engineBadge.text = "INIT ERROR"
+                    engineBadge.setTextColor(RED)
+                    dropStatus.text = err ?: "yt-dlp init error"
+                    dropStatus.setTextColor(RED)
+                }
+            }
+        }
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -149,9 +163,8 @@ class MainActivity : Activity() {
             label(" yt-dlp", 13f, CYAN, bold = true).apply { setPadding(dp(2), dp(3), 0, 0) }
         )
         header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        header.addView(
-            pill("KOTLIN • TINY", Color.parseColor("#182623"), GREEN)
-        )
+        engineBadge = pill("LOADING YT-DLP", Color.parseColor("#182623"), AMBER)
+        header.addView(engineBadge)
         root.addView(header)
         root.addView(divider())
 
@@ -250,7 +263,7 @@ class MainActivity : Activity() {
             }
         )
         dropZone.addView(
-            label("Direct media, Termux yt-dlp, or Bridge API", 11.5f, TEXT_SUB)
+            label("YouTube, Shorts, TikTok, Instagram, X & 1000+ sites", 11.5f, TEXT_SUB)
         )
         col.addView(dropZone, matchWrap(bottom = 14))
 
@@ -322,23 +335,7 @@ class MainActivity : Activity() {
                 }
             )
         }
-        col.addView(engRow, matchWrap(top = 6, bottom = 8))
-
-        // Optional Bridge API input
-        bridgeContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        bridgeInput = EditText(this).apply {
-            hint = "Bridge URL (e.g. http://192.168.1.5:8787)"
-            setText(HistoryStore.loadBridgeUrl(this@MainActivity))
-            setHintTextColor(TEXT_MUTED)
-            setTextColor(TEXT)
-            textSize = 13f
-            inputType = InputType.TYPE_TEXT_VARIATION_URI
-            isSingleLine = true
-            background = roundRectStroke(SURFACE_ALT, dp(10), BORDER, dp(1))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-        }
-        bridgeContainer.addView(bridgeInput, matchWrap(bottom = 8))
-        col.addView(bridgeContainer)
+        col.addView(engRow, matchWrap(top = 6, bottom = 10))
 
         // Primary CTA
         val cta = label("⬇   Download Now", 15f, TEXT, bold = true).apply {
@@ -490,7 +487,6 @@ class MainActivity : Activity() {
             v.background = roundRectStroke(if (sel) Color.parseColor("#1D263B") else SURFACE, dp(8), if (sel) CYAN else BORDER, dp(1))
             v.setTextColor(if (sel) CYAN else TEXT_SUB)
         }
-        bridgeContainer.visibility = if (engineMode == EngineMode.BRIDGE) View.VISIBLE else View.GONE
     }
 
     private fun pasteFromClipboard() {
@@ -513,9 +509,6 @@ class MainActivity : Activity() {
             dropStatus.setTextColor(AMBER)
             return
         }
-        val bridge = bridgeInput.text.toString().trim()
-        HistoryStore.saveBridgeUrl(this, bridge)
-
         val item = DownloadItem(
             id = System.currentTimeMillis().toString(),
             url = url,
@@ -529,7 +522,7 @@ class MainActivity : Activity() {
         dropStatus.text = "Added to queue!"
         dropStatus.setTextColor(GREEN)
 
-        DownloadEngine.enqueue(this, item, bridge) {
+        DownloadEngine.enqueue(this, item) {
             runOnUiThread {
                 synchronized(itemsLock) { HistoryStore.save(this, items) }
                 lastDlSig = ""
@@ -548,8 +541,7 @@ class MainActivity : Activity() {
         item.downloadedBytes = 0L
         item.totalBytes = 0L
         item.error = ""
-        val bridge = HistoryStore.loadBridgeUrl(this)
-        DownloadEngine.enqueue(this, item, bridge) {
+        DownloadEngine.enqueue(this, item) {
             runOnUiThread {
                 synchronized(itemsLock) { HistoryStore.save(this, items) }
                 lastDlSig = ""
@@ -609,7 +601,8 @@ class MainActivity : Activity() {
             )
             top.addView(pill(it.status, SURFACE_ALT, if (it.status == "Downloading") CYAN else AMBER))
             card.addView(top, matchWrap(bottom = 4))
-            card.addView(label("${formatLabel(it.fmt)} • ${EngineMode.valueOf(it.engine).label}", 10.5f, TEXT_MUTED), matchWrap(bottom = 7))
+            val engLabel = try { EngineMode.valueOf(it.engine).label } catch (_: Exception) { EngineMode.YTDLP.label }
+            card.addView(label("${formatLabel(it.fmt)} • $engLabel", 10.5f, TEXT_MUTED), matchWrap(bottom = 7))
 
             val track = FrameLayout(this).apply { background = roundRect(Color.parseColor("#222A3A"), dp(4)) }
             val fill = View(this).apply { background = roundRect(ACCENT, dp(4)) }
