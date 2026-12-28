@@ -11,8 +11,8 @@ android {
         applicationId = "com.dropdl.app"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "2.0.0"
+        versionCode = 4
+        versionName = "2.0.1"
 
         // Only arm64-v8a to keep the standalone yt-dlp APK as small as possible
         ndk {

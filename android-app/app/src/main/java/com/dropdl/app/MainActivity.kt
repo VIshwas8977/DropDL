@@ -102,12 +102,21 @@ class MainActivity : Activity() {
         switchTab("drop")
         handler.post(tickRunnable)
 
-        // Pre-initialize embedded yt-dlp + ffmpeg in the background
+        // Pre-initialize embedded yt-dlp + ffmpeg, then silently update yt-dlp to latest
         DownloadEngine.initAsync(this) { ok, err ->
             runOnUiThread {
                 if (ok) {
-                    engineBadge.text = "YT-DLP READY"
-                    engineBadge.setTextColor(GREEN)
+                    engineBadge.text = "UPDATING..."
+                    engineBadge.setTextColor(CYAN)
+                    DownloadEngine.updateYtDlpAsync(this@MainActivity) { updOk, msg ->
+                        runOnUiThread {
+                            engineBadge.text = "YT-DLP READY"
+                            engineBadge.setTextColor(if (updOk) GREEN else AMBER)
+                            if (updOk && msg.contains("updated", ignoreCase = true)) {
+                                Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
                 } else {
                     engineBadge.text = "INIT ERROR"
                     engineBadge.setTextColor(RED)
@@ -163,7 +172,19 @@ class MainActivity : Activity() {
             label(" yt-dlp", 13f, CYAN, bold = true).apply { setPadding(dp(2), dp(3), 0, 0) }
         )
         header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        engineBadge = pill("LOADING YT-DLP", Color.parseColor("#182623"), AMBER)
+        engineBadge = pill("LOADING YT-DLP", Color.parseColor("#182623"), AMBER).apply {
+            setOnClickListener {
+                engineBadge.text = "UPDATING..."
+                engineBadge.setTextColor(CYAN)
+                DownloadEngine.updateYtDlpAsync(this@MainActivity) { ok, msg ->
+                    runOnUiThread {
+                        engineBadge.text = "YT-DLP READY"
+                        engineBadge.setTextColor(if (ok) GREEN else AMBER)
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
         header.addView(engineBadge)
         root.addView(header)
         root.addView(divider())

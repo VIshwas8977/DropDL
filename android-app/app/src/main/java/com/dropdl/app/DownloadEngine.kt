@@ -38,6 +38,30 @@ object DownloadEngine {
         }
     }
 
+    fun updateYtDlpAsync(context: Context, onDone: (Boolean, String) -> Unit) {
+        val appCtx = context.applicationContext
+        pool.execute {
+            if (!ensureInitialized(appCtx)) {
+                onDone(false, ytdlpInitError ?: "yt-dlp not initialized")
+                return@execute
+            }
+            try {
+                val status = YoutubeDL.getInstance().updateYoutubeDL(
+                    appCtx,
+                    YoutubeDL.UpdateChannel._STABLE
+                )
+                val msg = when (status) {
+                    YoutubeDL.UpdateStatus.DONE -> "yt-dlp updated to latest!"
+                    YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "yt-dlp is already up to date"
+                    else -> "yt-dlp update status: $status"
+                }
+                onDone(true, msg)
+            } catch (e: Exception) {
+                onDone(false, Fmt.shorten(e.message ?: "Update failed", 90))
+            }
+        }
+    }
+
     private fun ensureInitialized(appCtx: Context): Boolean {
         if (ytdlpReady) return true
         synchronized(initLock) {
@@ -81,7 +105,13 @@ object DownloadEngine {
                     item.error = "Cancelled by user"
                 } else {
                     item.status = "Failed"
-                    item.error = Fmt.shorten(e.message ?: "Download error", 110)
+                    val raw = e.message ?: "Download error"
+                    // Prefer the real ERROR: line over WARNING: banner lines
+                    val errLine = raw.lineSequence()
+                        .firstOrNull { it.trim().startsWith("ERROR:", ignoreCase = true) }
+                        ?: raw.lineSequence().firstOrNull { it.isNotBlank() && !it.trim().startsWith("WARNING:") }
+                        ?: raw
+                    item.error = Fmt.shorten(errLine.trim(), 120)
                 }
                 item.speedBps = 0L
                 item.etaSec = -1L
