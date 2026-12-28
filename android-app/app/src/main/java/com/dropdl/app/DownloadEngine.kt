@@ -104,11 +104,22 @@ object DownloadEngine {
         streamUrlToDownloads(context, item, targetUrl, cancelled)
     }
 
+    private val SITE_DOMAINS = listOf(
+        "youtube.com", "youtu.be", "tiktok.com", "instagram.com",
+        "twitter.com", "x.com", "facebook.com", "reddit.com", "vimeo.com"
+    )
+
     private fun runDirectDownload(
         context: Context,
         item: DownloadItem,
         cancelled: AtomicBoolean
     ) {
+        val host = try { URL(item.url).host.lowercase() } catch (_: Exception) { "" }
+        if (SITE_DOMAINS.any { host.contains(it) }) {
+            throw IllegalStateException(
+                "YouTube/social links need yt-dlp extraction. Switch Engine Mode to 'Termux yt-dlp' or 'Bridge API'."
+            )
+        }
         streamUrlToDownloads(context, item, item.url, cancelled)
     }
 
@@ -130,6 +141,9 @@ object DownloadEngine {
         val code = conn.responseCode
         if (code !in 200..299) {
             conn.disconnect()
+            if (code == 429) {
+                throw IllegalStateException("HTTP 429 (rate limited). Use Termux yt-dlp or Bridge API for video sites.")
+            }
             throw IllegalStateException("HTTP $code")
         }
 

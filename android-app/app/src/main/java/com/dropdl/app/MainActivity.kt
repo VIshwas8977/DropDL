@@ -8,6 +8,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -17,6 +18,7 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -131,7 +133,7 @@ class MainActivity : Activity() {
             setBackgroundColor(BG)
         }
 
-        // Top Header
+        // Top Header (respects status bar / cutout insets on Android 15+)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -163,7 +165,7 @@ class MainActivity : Activity() {
         body.addView(progressView)
         root.addView(body, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        // Bottom Navigation
+        // Bottom Navigation (respects gesture/nav bar insets on Android 15+)
         root.addView(divider())
         val nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -173,6 +175,28 @@ class MainActivity : Activity() {
         nav.addView(buildNavItem("downloading", "⟳", "Downloading"), LinearLayout.LayoutParams(0, dp(64), 1f))
         nav.addView(buildNavItem("progress", "✓", "Progress"), LinearLayout.LayoutParams(0, dp(64), 1f))
         root.addView(nav)
+
+        // Apply system bar insets cleanly (no status bar or gesture bar overlap)
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val topInset: Int
+            val bottomInset: Int
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val sys = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
+                )
+                topInset = sys.top
+                bottomInset = sys.bottom
+            } else {
+                @Suppress("DEPRECATION")
+                topInset = insets.systemWindowInsetTop
+                @Suppress("DEPRECATION")
+                bottomInset = insets.systemWindowInsetBottom
+            }
+            header.setPadding(dp(16), dp(14) + topInset, dp(16), dp(14))
+            nav.setPadding(0, 0, 0, bottomInset)
+            insets
+        }
+        root.requestApplyInsets()
 
         return root
     }
