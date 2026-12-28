@@ -1,0 +1,23 @@
+# Windows build artifacts
+windows-app/build/
+windows-app/dist/
+windows-app/*.spec
+windows-app/__pycache__/
+*.pyc
+
+# Android build artifacts
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+*.iml
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Compiled binaries (keep Releases for binaries, or remove these lines if tracking)
+# *.exe
+# *.apk
